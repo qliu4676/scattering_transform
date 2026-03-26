@@ -138,6 +138,7 @@ class ST_2D(object):
 
     def forward(self, data, J, L, algorithm='fast',
                 j1j2_criteria='j2>j1', pseudo_coef=1,
+                return_I=False,
                 if_large_batch=False,
                 ):
         '''
@@ -205,6 +206,10 @@ class ST_2D(object):
         C11_reduced= torch.zeros((N_image,J,J,L), dtype=data.dtype)
         E_residual = torch.zeros((N_image,J,L,J,L), dtype=data.dtype)
         
+        if return_I:
+            I1_all = torch.zeros((N_image,J,L,M,N), dtype=data.dtype)
+            I2_all = torch.zeros((N_image,J,L,J,L,M,N), dtype=data.dtype)
+        
         # move torch tensors to gpu device, if required
         if self.device=='gpu':
             data = data.cuda()
@@ -237,6 +242,8 @@ class ST_2D(object):
                         data_f_small[:,None,:,:] * wavelet_f[None,:,:,:],
                         dim=(-2,-1),
                     ).abs()
+                    if return_I:
+                        I1_all[:,j1,:,:I1.shape[-2],:I1.shape[-1]] = I1
                     if weight is None:
                         weight_temp = 1
                     else:
@@ -261,6 +268,8 @@ class ST_2D(object):
                                 I1_f_small[:,:,None,:,:] * wavelet_f2[None,None,:,:,:], 
                                 dim=(-2,-1),
                             ).abs()
+                            if return_I:
+                                I2_all[:,j1,:,j2,:,:I2.shape[-2],:I2.shape[-1]] = I2
                             if weight is None:
                                 weight_temp = 1
                             else:
@@ -366,7 +375,13 @@ class ST_2D(object):
             C00.sum(-1),
             C11_reduced.reshape((N_image,-1))
         ), 1)
-        return S, S0, S1, S2, C00, E_residual, L2, C01_reduced.reshape((N_image,-1))
+        
+        C11 = C11_reduced.reshape((N_image,-1))
+        
+        if return_I:
+            return S, S0, S1, S2, C00, E_residual, L2, C11, I1_all, I2_all
+        else:
+            return S, S0, S1, S2, C00, E_residual, L2, C11, I1_all, I2_all
     
     
     def phase_harmonics(self, data, J, L):

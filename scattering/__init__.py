@@ -36,6 +36,8 @@ def synthesis(
     phi4=False, phi4_j=False, hist=False, hist_factor=1, hist_j=False, hist_j_factor=1,
     ensemble=False,
     N_ensemble=1,
+    N_synthesis=1,
+    alpha_init=0.01,
     reference_P00=None,
     pseudo_coef=1,
     remove_edge=False
@@ -109,9 +111,9 @@ Use * or + to connect more than one condition.
                 st_calc.add_ref(ref=image_ref)
 
         if estimator_name=='s_mean_iso':
-            func_s = lambda x: st_calc.scattering_coef(x, flatten=True)['for_synthesis_iso']
+            func_s = lambda x: st_calc.scattering_coef(x)['for_synthesis_iso']
         if estimator_name=='s_mean':
-            func_s = lambda x: st_calc.scattering_coef(x, flatten=True)['for_synthesis']
+            func_s = lambda x: st_calc.scattering_coef(x)['for_synthesis']
         if 's_cov_func' in estimator_name:
             def func_s(image):
                 s_cov_set = st_calc.scattering_cov(
@@ -156,7 +158,7 @@ Use * or + to connect more than one condition.
             def func_s(image):
                 result = st_calc.scattering_cov_2fields(
                     image, image_b, use_ref=True, if_large_batch=if_large_batch, C11_criteria=C11_criteria,
-                    normalization=normalization, pseudo_coef=pseudo_coef, remove_edge=remove_edge
+                    normalization=normalization, remove_edge=remove_edge
                 )
                 select =(result['index_for_synthesis_iso'][0]!=1) * (result['index_for_synthesis_iso'][0]!=3) *\
                         (result['index_for_synthesis_iso'][0]!=7) * (result['index_for_synthesis_iso'][0]!=11)*\
@@ -166,7 +168,7 @@ Use * or + to connect more than one condition.
             def func_s(image):
                 result = st_calc.scattering_cov_2fields(
                     image, image_b, use_ref=True, if_large_batch=if_large_batch, C11_criteria=C11_criteria,
-                    normalization=normalization, pseudo_coef=pseudo_coef, remove_edge=remove_edge
+                    normalization=normalization, remove_edge=remove_edge
                 )
                 select =(result['index_for_synthesis'][0]!=1) * (result['index_for_synthesis'][0]!=3) *\
                         (result['index_for_synthesis'][0]!=7) * (result['index_for_synthesis'][0]!=11) *\
@@ -215,14 +217,28 @@ Use * or + to connect more than one condition.
         return ((target - model)**2).mean()*1e8
     
     # synthesis
-    image_syn = synthesis_general(
-        target, image_init, func, quadratic_loss, 
-        mode=mode, 
-        optim_algorithm=optim_algorithm, steps=steps, learning_rate=learning_rate,
-        device=device, precision=precision, print_each_step=print_each_step,
-        Fourier=Fourier, ensemble=ensemble,
-    )
-    return image_syn
+    kw_synthesis = dict(mode=mode, optim_algorithm=optim_algorithm, 
+                        steps=steps, learning_rate=learning_rate,
+                        device=device, precision=precision, 
+                        print_each_step=print_each_step,
+                        Fourier=Fourier, ensemble=ensemble, 
+                        alpha_init=alpha_init)
+    if N_synthesis > 1:
+        image_syn_list = np.empty((N_syn, target.shape[0], M, N))
+        for k in range(N_synthesis):
+            image_syn = synthesis_general(
+                target, image_init, func, quadratic_loss, 
+                seed=seed+k, **kw_synthesis,
+            )
+            image_syn_list[k] = image_syn
+        return image_syn_list
+    
+    else:
+        image_syn = synthesis_general(
+            target, image_init, func, quadratic_loss, 
+            seed=seed, **kw_synthesis,
+        )
+        return image_syn
 
 # histogram
 def func_hist(image):
@@ -272,7 +288,7 @@ def synthesis_general(
     target, image_init, estimator_function, loss_function, 
     mode='image', optim_algorithm='LBFGS', steps=100, learning_rate=0.5,
     device='gpu', precision='single', print_each_step=False, Fourier=False,
-    ensemble=False,
+    ensemble=False, seed=None, alpha_init=0.01
 ):
     # define parameters
     N_image = image_init.shape[0]
@@ -303,22 +319,33 @@ def synthesis_general(
     
     # define optimizable image model
     class OptimizableImage(torch.nn.Module):
-        def __init__(self, input_init, Fourier=False):
-            # super(OptimizableImage, self).__init__()
+        def __init__(self, base_image, delta_init, alpha=1.0, Fourier=False):
             super().__init__()
-            self.param = torch.nn.Parameter( input_init )
-            
-            if Fourier: 
-                self.image = torch.fft.ifftn(
-                    self.param[0] + 1j*self.param[1],
-                    dim=(-2,-1)).real
-            else: self.image = self.param
+            self.base_image = base_image
+            self.param = torch.nn.Parameter(delta_init)
+            self.alpha = alpha
+            self.Fourier = Fourier
+
+        @property
+        def image(self):
+            if self.Fourier:
+                delta = torch.fft.ifftn(
+                    self.param[0] + 1j * self.param[1],
+                    dim=(-2, -1)
+                ).real
+            else:
+                delta = self.param
+            return self.base_image + self.alpha * delta
     
     if Fourier: 
         temp = torch.fft.fftn(image_init, dim=(-2,-1))
         input_init = torch.cat((temp.real[None,...], temp.imag[None,...]), dim=0)
     else: input_init = image_init
-    image_model = OptimizableImage(input_init, Fourier)
+
+    ### Optimizing delta relative to the backbone ###
+    torch.manual_seed(seed)
+    delta_init = alpha_init * input_init.std() * torch.randn_like(input_init)
+    image_model = OptimizableImage(input_init, delta_init, alpha=1.0, Fourier=Fourier)
         
     # define optimizer
     if optim_algorithm   =='Adam':
@@ -778,8 +805,10 @@ def prepare_threshold_func(
     idx, covs_all = harmonic_transform(s_cov_set, mask=None, output_info=True, if_iso=if_iso)
     mean = covs_all.mean(0)
     print(len(covs_all))
-    std = covs_all.std(0) * (len(covs_all) / (len(covs_all)-1))**0.5
-#     std = covs_all.std(0)
+    if len(covs_all) > 1:
+        std = covs_all.std(0) * (len(covs_all) / (len(covs_all)-1))**0.5
+    else:
+        std = covs_all.std(0)
     
     # compute thresholding mask
     mask_list = []
